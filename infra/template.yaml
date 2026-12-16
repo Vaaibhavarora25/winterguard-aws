@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: WinterGuard AWS - North India Cold-Wave, GRAP AQI Escalation, and Shelter Incident Platform
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        AWS_MODE: live
+        STATE_TABLE_NAME: !Ref WinterGuardStateTable
+        ALERT_QUEUE_URL: !Ref AlertDispatchQueue
+        ALERT_DLQ_URL: !Ref AlertDispatchDLQ
+        ARCHIVE_BUCKET_NAME: !Ref TelemetryArchiveBucket
+        BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+
+Resources:
+  WinterGuardApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,Idempotency-Key'"
+        AllowOrigin: "'*'"
+
+  WinterGuardStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  AlertDispatchDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  AlertDispatchQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt AlertDispatchDLQ.Arn
+        maxReceiveCount: 3
+
+  TelemetryArchiveBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  IngestTelemetryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/
+      Handler: winterguard.lambda_handlers.ingest_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WinterGuardStateTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt AlertDispatchQueue.QueueName
+        - S3WritePolicy:
+            BucketName: !Ref TelemetryArchiveBucket
+      Events:
+        TelemetryPost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/telemetry
+            Method: post
+
+  ShelterAllocatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/
+      Handler: winterguard.lambda_handlers.allocate_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WinterGuardStateTable
+      Events:
+        ShelterAllocatePost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/shelters/allocate
+            Method: post
+
+  TriageEscalatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/
+      Handler: winterguard.lambda_handlers.escalator_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WinterGuardStateTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt AlertDispatchDLQ.QueueName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: '*'
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt AlertDispatchQueue.Arn
+            BatchSize: 10
+        PeriodicSweep:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${WinterGuardApi}.execute-api.${AWS::Region}.amazonaws.com/prod/'
+  StateTableName:
+    Value: !Ref WinterGuardStateTable
+  AlertQueueUrl:
+    Value: !Ref AlertDispatchQueue
+  AlertDlqUrl:
+    Value: !Ref AlertDispatchDLQ
+  ArchiveBucket:
+    Value: !Ref TelemetryArchiveBucket
