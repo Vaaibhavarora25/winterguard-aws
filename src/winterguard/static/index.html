@@ -31,7 +31,7 @@
   </style>
 </head>
 <body>
-  <h1>WinterGuard AWS</h1>
+  <h1>WinterGuard AWS <span id="modeBadge" class="badge NORMAL" style="vertical-align:middle;margin-left:8px;">AWS_MODE=local</span></h1>
   <div class="sub">North India Cold-Wave, GRAP Stage I-IV Escalation, and Optimistic Shelter Dispatch Console (DynamoDB + SQS + EventBridge + Bedrock)</div>
 
   <div class="controls">
@@ -88,6 +88,7 @@ async function refreshAll() {
     fetch('/api/shelters').then(r=>r.json()),
     fetch('/api/events?limit=25').then(r=>r.json()),
   ]);
+  document.getElementById('modeBadge').textContent = `AWS_MODE=${m.mode || 'local'}`;
   document.getElementById('kpis').innerHTML = `
     <div class="card"><div class="label">Incidents Tracked</div><div class="kpi">${m.total_incidents}</div></div>
     <div class="card"><div class="label">SQS Alerts Dispatched</div><div class="kpi">${m.dispatched_alerts}</div></div>

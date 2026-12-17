@@ -8,17 +8,18 @@ from typing import Annotated
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
-from .aws_store import LocalAWSStore
+from .aws_store import LiveAWSStore, LocalAWSStore, create_store
 from .engine import IdempotencyConflictError, WinterGuardEngine
 from .models import ShelterAllocateRequest, ShelterSeed, TelemetryIngest
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 
 
-def create_app(store: LocalAWSStore | None = None) -> FastAPI:
+def create_app(store: LocalAWSStore | LiveAWSStore | None = None) -> FastAPI:
     app = FastAPI(title="WinterGuard AWS", version="1.0.0")
-    engine = WinterGuardEngine(store=store or LocalAWSStore())
-    engine.seed_default_shelters()
+    engine = WinterGuardEngine(store=store or create_store())
+    if getattr(engine.store, "mode", "local") == "local" or not engine.store.list_shelters():
+        engine.seed_default_shelters()
     app.state.engine = engine
 
     @app.get("/", response_class=HTMLResponse)
@@ -27,7 +28,7 @@ def create_app(store: LocalAWSStore | None = None) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict:
-        return {"status": "ok", "service": "winterguard-aws"}
+        return {"status": "ok", "service": "winterguard-aws", "mode": getattr(engine.store, "mode", "local")}
 
     @app.post("/api/telemetry")
     def ingest_telemetry(
@@ -74,6 +75,7 @@ def create_app(store: LocalAWSStore | None = None) -> FastAPI:
         incidents = engine.store.list_incidents(limit=200)
         shelters = engine.store.list_shelters()
         return {
+            "mode": getattr(engine.store, "mode", "local"),
             "total_incidents": len(incidents),
             "dispatched_alerts": sum(1 for i in incidents if i.status == "DISPATCHED"),
             "dlq_incidents": sum(1 for i in incidents if i.status == "DLQ"),

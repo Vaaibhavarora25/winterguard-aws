@@ -14,7 +14,7 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from winterguard.api import create_app
-from winterguard.aws_store import IdempotencyConflictError, LocalAWSStore
+from winterguard.aws_store import IdempotencyConflictError, LiveAWSStore, LocalAWSStore, create_store
 from winterguard.engine import (
     WinterGuardEngine,
     classify_cold_wave,
@@ -181,3 +181,144 @@ def test_lambda_handlers_smoke():
     assert r2["statusCode"] == 409
     r3 = escalator_handler({"Records": [{"body": "x"}]})
     assert r3["processed_sqs_records"] == 1
+
+
+class _ConditionalFail(Exception):
+    def __init__(self):
+        super().__init__("ConditionalCheckFailedException")
+        self.response = {"Error": {"Code": "ConditionalCheckFailedException"}}
+
+
+class _FakeDDB:
+    def __init__(self):
+        self.items = {}
+        self.put_calls = []
+        self.update_calls = []
+
+    def put_item(self, TableName, Item, ConditionExpression=None):
+        self.put_calls.append({"TableName": TableName, "ConditionExpression": ConditionExpression})
+        pk = (Item["PK"]["S"], Item["SK"]["S"])
+        if ConditionExpression == "attribute_not_exists(PK)" and pk in self.items:
+            raise _ConditionalFail()
+        self.items[pk] = dict(Item)
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def get_item(self, TableName, Key, ConsistentRead=False):
+        pk = (Key["PK"]["S"], Key["SK"]["S"])
+        return {"Item": self.items[pk]} if pk in self.items else {}
+
+    def query(self, TableName, IndexName, KeyConditionExpression, ExpressionAttributeValues, **kwargs):
+        target = ExpressionAttributeValues[":pk"]["S"]
+        matched = [v for v in self.items.values() if v.get("GSI1PK", {}).get("S") == target]
+        return {"Items": matched}
+
+    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeValues, ConditionExpression=None, ExpressionAttributeNames=None, ReturnValues=None):
+        self.update_calls.append({"ConditionExpression": ConditionExpression, "UpdateExpression": UpdateExpression})
+        pk = (Key["PK"]["S"], Key["SK"]["S"])
+        item = dict(self.items[pk])
+        if ConditionExpression and "#ver = :expected AND available_beds >= :b" in ConditionExpression:
+            expected_v = int(ExpressionAttributeValues[":expected"]["N"])
+            beds_req = int(ExpressionAttributeValues[":b"]["N"])
+            cur_v = int(item["version"]["N"])
+            cur_b = int(item["available_beds"]["N"])
+            if cur_v != expected_v or cur_b < beds_req:
+                raise _ConditionalFail()
+            item["available_beds"] = {"N": str(cur_b - beds_req)}
+            item["version"] = {"N": str(cur_v + 1)}
+            item["updated_at"] = ExpressionAttributeValues[":now"]
+        elif ":st" in ExpressionAttributeValues:
+            item["status"] = ExpressionAttributeValues[":st"]
+            item["data_json"] = ExpressionAttributeValues[":dj"]
+        self.items[pk] = item
+        return {"Attributes": item}
+
+
+class _FakeSQS:
+    def __init__(self):
+        self.sent = []
+
+    def send_message(self, QueueUrl, MessageBody):
+        self.sent.append({"QueueUrl": QueueUrl, "MessageBody": json.loads(MessageBody)})
+        return {"MessageId": f"real-sqs-{len(self.sent)}"}
+
+
+class _FakeS3:
+    def __init__(self):
+        self.puts = []
+
+    def put_object(self, Bucket, Key, Body, ContentType):
+        self.puts.append({"Bucket": Bucket, "Key": Key, "Body": Body, "ContentType": ContentType})
+
+
+class _FakeEvents:
+    def __init__(self):
+        self.entries = []
+
+    def put_events(self, Entries):
+        self.entries.extend(Entries)
+        return {"FailedEntryCount": 0}
+
+
+def test_live_aws_store_conditional_idempotency_and_routing():
+    ddb = _FakeDDB()
+    sqs = _FakeSQS()
+    s3 = _FakeS3()
+    ev = _FakeEvents()
+    live = LiveAWSStore(
+        table_name="WinterGuardStateTable",
+        queue_url="https://sqs.ap-south-1.amazonaws.com/123/alerts",
+        dlq_url="https://sqs.ap-south-1.amazonaws.com/123/dlq",
+        bucket_name="wg-archive-bucket",
+        event_bus_name="default",
+        dynamodb_client=ddb,
+        sqs_client=sqs,
+        s3_client=s3,
+        events_client=ev,
+    )
+    engine = WinterGuardEngine(store=live)
+    t = TelemetryIngest(ward_id="w-live", ward_name="Anand Vihar", aqi=468, pm25=330.0, temp_c=1.9, temp_departure_c=-6.7)
+
+    rec1 = engine.ingest_telemetry(t, idempotency_key="live-key-1")
+    assert rec1.status == "DISPATCHED" and rec1.replayed is False
+    assert ddb.put_calls[0]["ConditionExpression"] == "attribute_not_exists(PK)"
+    assert len(s3.puts) == 1 and s3.puts[0]["Bucket"] == "wg-archive-bucket"
+    assert len(sqs.sent) == 1 and sqs.sent[0]["QueueUrl"].endswith("/alerts")
+
+    # Replay with exact same key & payload returns existing record cleanly
+    rec2 = engine.ingest_telemetry(t, idempotency_key="live-key-1")
+    assert rec2.replayed is True and rec2.incident_id == rec1.incident_id and len(sqs.sent) == 1
+
+    # Different payload with same key raises IdempotencyConflictError
+    with pytest.raises(IdempotencyConflictError):
+        engine.ingest_telemetry(t.model_copy(update={"aqi": 150}), idempotency_key="live-key-1")
+
+    # Simulated failure routes directly to DLQ
+    rec_dlq = engine.ingest_telemetry(t, idempotency_key="live-key-dlq", simulate_dispatch_failure=True)
+    assert rec_dlq.status == "DLQ" and sqs.sent[-1]["QueueUrl"].endswith("/dlq")
+
+
+def test_live_aws_store_shelter_cas_and_eventbridge():
+    ddb = _FakeDDB()
+    ev = _FakeEvents()
+    live = LiveAWSStore(table_name="WinterGuardStateTable", event_bus_name="default", dynamodb_client=ddb, events_client=ev)
+    engine = WinterGuardEngine(store=live)
+    live.upsert_shelter(ShelterSeed(shelter_id="sh-live", name="ISBT Live", district="Delhi", total_beds=20, available_beds=3))
+
+    ok = engine.allocate_shelter_beds(ShelterAllocateRequest(shelter_id="sh-live", beds=2, requester="ops"))
+    assert ok.allocated is True and ok.available_beds == 1 and ok.version == 2
+    assert "#ver = :expected AND available_beds >= :b" in ddb.update_calls[0]["ConditionExpression"]
+
+    fail = engine.allocate_shelter_beds(ShelterAllocateRequest(shelter_id="sh-live", beds=5, requester="ops"))
+    assert fail.allocated is False and fail.available_beds == 1
+
+    sweep = engine.run_scheduled_sweep()
+    assert sweep["shelters_checked"] == 1
+    assert len(ev.entries) == 1 and ev.entries[0]["Source"] == "winterguard.aws"
+
+
+def test_create_store_mode_selection(monkeypatch):
+    monkeypatch.setenv("AWS_MODE", "local")
+    assert isinstance(create_store(), LocalAWSStore)
+    monkeypatch.setenv("AWS_MODE", "live")
+    assert isinstance(create_store(), LiveAWSStore)
+

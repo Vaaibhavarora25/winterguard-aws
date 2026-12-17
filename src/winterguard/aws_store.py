@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -24,6 +25,8 @@ class IdempotencyConflictError(ValueError):
 
 class LocalAWSStore:
     """Thread-safe SQLite store mirroring DynamoDB conditional locks, SQS/DLQ, S3, and EventBridge."""
+
+    mode: str = "local"
 
     def __init__(self, db_path: str | pathlib.Path = ":memory:", archive_dir: pathlib.Path | None = None):
         self._lock = threading.RLock()
@@ -313,6 +316,310 @@ class LocalAWSStore:
             version=int(row["version"]),
             updated_at=row["updated_at"],
         )
+
+
+def _is_conditional_check_failed(exc: Exception) -> bool:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict) and resp.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+        return True
+    return "ConditionalCheckFailedException" in type(exc).__name__ or "ConditionalCheckFailedException" in str(exc)
+
+
+class LiveAWSStore:
+    """Real AWS SDK store using DynamoDB conditional expressions, SQS + DLQ, S3, and EventBridge."""
+
+    mode: str = "live"
+
+    def __init__(
+        self,
+        *,
+        table_name: str | None = None,
+        queue_url: str | None = None,
+        dlq_url: str | None = None,
+        bucket_name: str | None = None,
+        event_bus_name: str | None = None,
+        region_name: str | None = None,
+        dynamodb_client: object | None = None,
+        sqs_client: object | None = None,
+        s3_client: object | None = None,
+        events_client: object | None = None,
+    ):
+        self.table_name = table_name or os.environ.get("STATE_TABLE_NAME", "WinterGuardStateTable")
+        self.queue_url = queue_url if queue_url is not None else os.environ.get("ALERT_QUEUE_URL", "")
+        self.dlq_url = dlq_url if dlq_url is not None else os.environ.get("ALERT_DLQ_URL", "")
+        self.bucket_name = bucket_name if bucket_name is not None else os.environ.get("ARCHIVE_BUCKET_NAME", "")
+        self.event_bus_name = event_bus_name if event_bus_name is not None else os.environ.get("EVENT_BUS_NAME", "default")
+        self.region_name = region_name or os.environ.get("AWS_REGION", "ap-south-1")
+
+        self._ddb = dynamodb_client
+        self._sqs = sqs_client
+        self._s3 = s3_client
+        self._events = events_client
+        self._lock = threading.RLock()
+        self._recent_events: deque[DispatchEvent] = deque(maxlen=200)
+        self._dlq_seen = 0
+
+    def _client(self, service: str):
+        import boto3  # type: ignore
+
+        return boto3.client(service, region_name=self.region_name)
+
+    @property
+    def ddb(self):
+        if self._ddb is None:
+            self._ddb = self._client("dynamodb")
+        return self._ddb
+
+    @property
+    def sqs(self):
+        if self._sqs is None:
+            self._sqs = self._client("sqs")
+        return self._sqs
+
+    @property
+    def s3(self):
+        if self._s3 is None:
+            self._s3 = self._client("s3")
+        return self._s3
+
+    @property
+    def events(self):
+        if self._events is None:
+            self._events = self._client("events")
+        return self._events
+
+    def close(self) -> None:
+        return None
+
+    def record_event(self, channel: str, detail_type: str, payload: dict) -> DispatchEvent:
+        ev = DispatchEvent(
+            event_id=f"ev-{uuid.uuid4().hex[:10]}",
+            channel=channel,  # type: ignore[arg-type]
+            detail_type=detail_type,
+            payload=payload,
+            created_at=utc_now_iso(),
+        )
+        with self._lock:
+            self._recent_events.appendleft(ev)
+        if channel == "EVENTBRIDGE" and self.event_bus_name:
+            self.events.put_events(
+                Entries=[
+                    {
+                        "Source": "winterguard.aws",
+                        "DetailType": detail_type,
+                        "Detail": json.dumps(payload),
+                        "EventBusName": self.event_bus_name,
+                    }
+                ]
+            )
+        return ev
+
+    def archive_s3_snapshot(self, key: str, payload: dict) -> str:
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        if self.bucket_name:
+            self.s3.put_object(Bucket=self.bucket_name, Key=key, Body=body, ContentType="application/json")
+        self.record_event("S3", "TelemetryArchived", {"bucket": self.bucket_name, "s3_key": key, "bytes": len(body)})
+        return key
+
+    def enqueue_sqs(self, queue_name: str, body: dict) -> str:
+        target_url = self.dlq_url if queue_name == "dlq" else self.queue_url
+        if queue_name == "dlq":
+            self._dlq_seen += 1
+        msg_id = f"sqs-{uuid.uuid4().hex[:12]}"
+        if target_url:
+            resp = self.sqs.send_message(QueueUrl=target_url, MessageBody=json.dumps(body))
+            if isinstance(resp, dict) and resp.get("MessageId"):
+                msg_id = str(resp["MessageId"])
+        self.record_event(
+            "SQS_DLQ" if queue_name == "dlq" else "SQS",
+            f"MessageQueued:{queue_name}",
+            {"msg_id": msg_id, "queue_url": target_url, **body},
+        )
+        return msg_id
+
+    def list_sqs(self, queue_name: str | None = None) -> list[dict]:
+        with self._lock:
+            items = list(self._recent_events)
+        target_ch = "SQS_DLQ" if queue_name == "dlq" else "SQS"
+        return [
+            {"msg_id": e.payload.get("msg_id", e.event_id), "queue_name": queue_name or e.channel, "body": e.payload, "created_at": e.created_at}
+            for e in items
+            if (queue_name is None and e.channel in ("SQS", "SQS_DLQ")) or e.channel == target_ch
+        ]
+
+    @staticmethod
+    def _idem_key_pk(idempotency_key: str) -> dict:
+        return {"PK": {"S": f"IDEM#{idempotency_key}"}, "SK": {"S": "META"}}
+
+    def get_incident_by_key(self, idempotency_key: str, payload_hash: str) -> IncidentRecord | None:
+        resp = self.ddb.get_item(TableName=self.table_name, Key=self._idem_key_pk(idempotency_key), ConsistentRead=True)
+        item = resp.get("Item")
+        if not item:
+            return None
+        if item["payload_hash"]["S"] != payload_hash:
+            raise IdempotencyConflictError(
+                f"Idempotency-Key '{idempotency_key}' was already committed with a different payload."
+            )
+        rec = IncidentRecord.model_validate_json(item["data_json"]["S"])
+        return rec.model_copy(update={"replayed": True})
+
+    def put_incident(self, record: IncidentRecord, payload_hash: str) -> IncidentRecord:
+        ttl = int(datetime.now(timezone.utc).timestamp()) + (14 * 86400)
+        item = {
+            **self._idem_key_pk(record.idempotency_key),
+            "GSI1PK": {"S": "INCIDENT"},
+            "GSI1SK": {"S": f"{record.created_at}#{record.incident_id}"},
+            "incident_id": {"S": record.incident_id},
+            "payload_hash": {"S": payload_hash},
+            "ward_id": {"S": record.ward_id},
+            "status": {"S": record.status},
+            "data_json": {"S": record.model_dump_json()},
+            "expires_at": {"N": str(ttl)},
+        }
+        try:
+            self.ddb.put_item(
+                TableName=self.table_name,
+                Item=item,
+                ConditionExpression="attribute_not_exists(PK)",
+            )
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                existing = self.get_incident_by_key(record.idempotency_key, payload_hash)
+                if existing is not None:
+                    return existing
+            raise
+        self.record_event(
+            "DYNAMODB",
+            "ConditionalPutIncident",
+            {"table": self.table_name, "incident_id": record.incident_id, "ward_id": record.ward_id, "grap_stage": record.grap_stage.value},
+        )
+        return record
+
+    def update_incident_status(self, incident_id: str, new_status: str) -> None:
+        resp = self.ddb.query(
+            TableName=self.table_name,
+            IndexName="StatusIndex",
+            KeyConditionExpression="GSI1PK = :pk",
+            ExpressionAttributeValues={":pk": {"S": "INCIDENT"}},
+            ScanIndexForward=False,
+            Limit=25,
+        )
+        for item in resp.get("Items", []):
+            if item.get("incident_id", {}).get("S") == incident_id:
+                rec = IncidentRecord.model_validate_json(item["data_json"]["S"]).model_copy(update={"status": new_status})
+                self.ddb.update_item(
+                    TableName=self.table_name,
+                    Key={"PK": item["PK"], "SK": item["SK"]},
+                    UpdateExpression="SET #st = :st, data_json = :dj",
+                    ExpressionAttributeNames={"#st": "status"},
+                    ExpressionAttributeValues={":st": {"S": new_status}, ":dj": {"S": rec.model_dump_json()}},
+                )
+                break
+
+    def list_incidents(self, limit: int = 50) -> list[IncidentRecord]:
+        resp = self.ddb.query(
+            TableName=self.table_name,
+            IndexName="StatusIndex",
+            KeyConditionExpression="GSI1PK = :pk",
+            ExpressionAttributeValues={":pk": {"S": "INCIDENT"}},
+            ScanIndexForward=False,
+            Limit=limit,
+        )
+        return [IncidentRecord.model_validate_json(it["data_json"]["S"]) for it in resp.get("Items", [])]
+
+    @staticmethod
+    def _shelter_key(shelter_id: str) -> dict:
+        return {"PK": {"S": f"SHELTER#{shelter_id}"}, "SK": {"S": "STATE"}}
+
+    def upsert_shelter(self, seed: ShelterSeed) -> ShelterState:
+        now = utc_now_iso()
+        existing = self.get_shelter(seed.shelter_id)
+        if existing is not None:
+            return existing
+        item = {
+            **self._shelter_key(seed.shelter_id),
+            "GSI1PK": {"S": "SHELTER"},
+            "GSI1SK": {"S": seed.shelter_id},
+            "shelter_id": {"S": seed.shelter_id},
+            "name": {"S": seed.name},
+            "district": {"S": seed.district},
+            "total_beds": {"N": str(seed.total_beds)},
+            "available_beds": {"N": str(seed.available_beds)},
+            "heating_ready": {"BOOL": seed.heating_ready},
+            "air_purifier_ready": {"BOOL": seed.air_purifier_ready},
+            "version": {"N": "1"},
+            "updated_at": {"S": now},
+        }
+        try:
+            self.ddb.put_item(TableName=self.table_name, Item=item, ConditionExpression="attribute_not_exists(PK)")
+        except Exception as exc:
+            if not _is_conditional_check_failed(exc):
+                raise
+        return self._item_to_shelter(item)
+
+    def get_shelter(self, shelter_id: str) -> ShelterState | None:
+        resp = self.ddb.get_item(TableName=self.table_name, Key=self._shelter_key(shelter_id), ConsistentRead=True)
+        item = resp.get("Item")
+        return self._item_to_shelter(item) if item else None
+
+    def list_shelters(self) -> list[ShelterState]:
+        resp = self.ddb.query(
+            TableName=self.table_name,
+            IndexName="StatusIndex",
+            KeyConditionExpression="GSI1PK = :pk",
+            ExpressionAttributeValues={":pk": {"S": "SHELTER"}},
+            ScanIndexForward=True,
+        )
+        return [self._item_to_shelter(it) for it in resp.get("Items", [])]
+
+    def compare_and_allocate_beds(self, shelter_id: str, beds: int, expected_version: int) -> ShelterState | None:
+        now = utc_now_iso()
+        try:
+            resp = self.ddb.update_item(
+                TableName=self.table_name,
+                Key=self._shelter_key(shelter_id),
+                UpdateExpression="SET available_beds = available_beds - :b, #ver = #ver + :one, updated_at = :now",
+                ConditionExpression="#ver = :expected AND available_beds >= :b",
+                ExpressionAttributeNames={"#ver": "version"},
+                ExpressionAttributeValues={
+                    ":b": {"N": str(beds)},
+                    ":one": {"N": "1"},
+                    ":expected": {"N": str(expected_version)},
+                    ":now": {"S": now},
+                },
+                ReturnValues="ALL_NEW",
+            )
+            return self._item_to_shelter(resp["Attributes"])
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                return None
+            raise
+
+    def list_events(self, limit: int = 80) -> list[DispatchEvent]:
+        with self._lock:
+            return list(self._recent_events)[:limit]
+
+    @staticmethod
+    def _item_to_shelter(item: dict) -> ShelterState:
+        return ShelterState(
+            shelter_id=item["shelter_id"]["S"],
+            name=item["name"]["S"],
+            district=item["district"]["S"],
+            total_beds=int(item["total_beds"]["N"]),
+            available_beds=int(item["available_beds"]["N"]),
+            heating_ready=bool(item["heating_ready"]["BOOL"]),
+            air_purifier_ready=bool(item["air_purifier_ready"]["BOOL"]),
+            version=int(item["version"]["N"]),
+            updated_at=item["updated_at"]["S"],
+        )
+
+
+def create_store() -> LocalAWSStore | LiveAWSStore:
+    """Selects LiveAWSStore when AWS_MODE=live, otherwise zero-config LocalAWSStore."""
+    if os.environ.get("AWS_MODE", "local").strip().lower() == "live":
+        return LiveAWSStore()
+    db_path = os.environ.get("WINTERGUARD_DB_PATH", ":memory:")
+    return LocalAWSStore(db_path=db_path)
 
 
 def invoke_aws_bedrock_optional(prompt_payload: dict) -> dict | None:

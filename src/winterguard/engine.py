@@ -6,7 +6,9 @@ import uuid
 
 from .aws_store import (
     IdempotencyConflictError,
+    LiveAWSStore,
     LocalAWSStore,
+    create_store,
     invoke_aws_bedrock_optional,
     stable_payload_hash,
     utc_now_iso,
@@ -118,8 +120,8 @@ def derive_actions(grap: GrapStage, cold: ColdWaveSeverity, telemetry: Telemetry
 class WinterGuardEngine:
     """Orchestrates telemetry ingestion, incident escalation, Bedrock advisories, and shelter locks."""
 
-    def __init__(self, store: LocalAWSStore | None = None):
-        self.store = store or LocalAWSStore()
+    def __init__(self, store: LocalAWSStore | LiveAWSStore | None = None):
+        self.store = store or create_store()
 
     def seed_default_shelters(self) -> list[ShelterState]:
         return [self.store.upsert_shelter(s) for s in DEFAULT_DELHI_SHELTERS]
