@@ -60,9 +60,10 @@
   </div>
 
 <script>
+const API_BASE = window.location.pathname.endsWith('/') ? window.location.pathname : window.location.pathname + '/';
 async function simulateWard(ward_id, ward_name, district, aqi, temp_c, temp_departure_c) {
   const key = `sim-${ward_id}-${Math.floor(Date.now()/10000)}`;
-  await fetch('/api/telemetry', {
+  await fetch(API_BASE + 'api/telemetry', {
     method: 'POST',
     headers: {'Content-Type':'application/json', 'Idempotency-Key': key},
     body: JSON.stringify({ ward_id, ward_name, district, aqi, pm25: aqi*0.72, temp_c, temp_departure_c, wind_kmh: 3.1, vulnerable_count: 1450, grid_load_pct: 92.4 })
@@ -70,7 +71,7 @@ async function simulateWard(ward_id, ward_name, district, aqi, temp_c, temp_depa
   await refreshAll();
 }
 async function allocBed(shelter_id) {
-  await fetch('/api/shelters/allocate', {
+  await fetch(API_BASE + 'api/shelters/allocate', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ shelter_id, beds: 2, requester: 'console-op' })
@@ -78,15 +79,15 @@ async function allocBed(shelter_id) {
   await refreshAll();
 }
 async function runSweep() {
-  await fetch('/api/sweep', { method: 'POST' });
+  await fetch(API_BASE + 'api/sweep', { method: 'POST' });
   await refreshAll();
 }
 async function refreshAll() {
   const [m, incs, shs, evs] = await Promise.all([
-    fetch('/api/metrics').then(r=>r.json()),
-    fetch('/api/incidents?limit=15').then(r=>r.json()),
-    fetch('/api/shelters').then(r=>r.json()),
-    fetch('/api/events?limit=25').then(r=>r.json()),
+    fetch(API_BASE + 'api/metrics').then(r=>r.json()),
+    fetch(API_BASE + 'api/incidents?limit=15').then(r=>r.json()),
+    fetch(API_BASE + 'api/shelters').then(r=>r.json()),
+    fetch(API_BASE + 'api/events?limit=25').then(r=>r.json()),
   ]);
   document.getElementById('modeBadge').textContent = `AWS_MODE=${m.mode || 'local'}`;
   document.getElementById('kpis').innerHTML = `

@@ -82,6 +82,71 @@ Resources:
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
 
+  WinterGuardConsoleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/
+      Handler: winterguard.lambda_handlers.console_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref WinterGuardStateTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt AlertDispatchQueue.QueueName
+        - S3WritePolicy:
+            BucketName: !Ref TelemetryArchiveBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - events:PutEvents
+              Resource: !Sub 'arn:aws:events:${AWS::Region}:${AWS::AccountId}:event-bus/default'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/*'
+      Events:
+        RootHtml:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /
+            Method: get
+        HealthGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /health
+            Method: get
+        IncidentsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/incidents
+            Method: get
+        SheltersGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/shelters
+            Method: get
+        EventsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/events
+            Method: get
+        MetricsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/metrics
+            Method: get
+        SweepPost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref WinterGuardApi
+            Path: /api/sweep
+            Method: post
+
   IngestTelemetryFunction:
     Type: AWS::Serverless::Function
     Properties:

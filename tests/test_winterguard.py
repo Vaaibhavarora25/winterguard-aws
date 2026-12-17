@@ -21,7 +21,7 @@ from winterguard.engine import (
     classify_grap_stage,
     compute_risk_score,
 )
-from winterguard.lambda_handlers import allocate_handler, escalator_handler, ingest_handler
+from winterguard.lambda_handlers import allocate_handler, console_handler, escalator_handler, ingest_handler
 from winterguard.models import ColdWaveSeverity, GrapStage, ShelterAllocateRequest, ShelterSeed, TelemetryIngest
 
 
@@ -162,11 +162,13 @@ def test_sam_template_yaml_valid():
         "AlertDispatchQueue",
         "AlertDispatchDLQ",
         "TelemetryArchiveBucket",
+        "WinterGuardConsoleFunction",
         "IngestTelemetryFunction",
         "ShelterAllocatorFunction",
         "TriageEscalatorFunction",
     ):
         assert expected in res
+    assert (pathlib.Path(__file__).resolve().parents[1] / "src" / "requirements.txt").exists()
 
 
 def test_lambda_handlers_smoke():
@@ -321,4 +323,29 @@ def test_create_store_mode_selection(monkeypatch):
     assert isinstance(create_store(), LocalAWSStore)
     monkeypatch.setenv("AWS_MODE", "live")
     assert isinstance(create_store(), LiveAWSStore)
+
+
+def test_console_lambda_handler_serves_stage_relative_ui_and_live_apis():
+    ddb = _FakeDDB()
+    ev = _FakeEvents()
+    live = LiveAWSStore(table_name="WinterGuardStateTable", event_bus_name="default", dynamodb_client=ddb, events_client=ev)
+    eng = WinterGuardEngine(store=live)
+
+    html_resp = console_handler({"httpMethod": "GET", "path": "/prod/"}, engine=eng)
+    assert html_resp["statusCode"] == 200
+    assert "text/html" in html_resp["headers"]["Content-Type"]
+    assert "API_BASE" in html_resp["body"] and "fetch('/api/" not in html_resp["body"]
+
+    health_resp = console_handler({"httpMethod": "GET", "path": "/health"}, engine=eng)
+    assert health_resp["statusCode"] == 200 and json.loads(health_resp["body"])["mode"] == "live"
+
+    shelters_resp = console_handler({"httpMethod": "GET", "path": "/api/shelters"}, engine=eng)
+    assert shelters_resp["statusCode"] == 200 and len(json.loads(shelters_resp["body"])) == 4
+
+    metrics_resp = console_handler({"httpMethod": "GET", "path": "/api/metrics"}, engine=eng)
+    assert metrics_resp["statusCode"] == 200 and json.loads(metrics_resp["body"])["total_beds"] == 525
+
+    sweep_resp = console_handler({"httpMethod": "POST", "path": "/api/sweep"}, engine=eng)
+    assert sweep_resp["statusCode"] == 200 and json.loads(sweep_resp["body"])["shelters_checked"] == 4
+
 
